@@ -18,7 +18,7 @@ try:
     with open('/etc/block-ips/config', 'r') as f:
         for line in f:
             if line.startswith('INSTALL_DIR='):
-                INSTALL_DIR = line.split('=')[1].strip()
+                INSTALL_DIR = line.split('=')[1].strip().strip('"').strip("'")
                 break
         else:
             raise ValueError("INSTALL_DIR not found in /etc/block-ips/config")
@@ -26,8 +26,8 @@ except Exception as e:
     print(f"Ошибка загрузки конфигурации: {e}")
     exit(1)
 
-# Определение директории логов
-LOG_DIR = os.path.join(os.path.dirname(INSTALL_DIR), "logs")
+# Определение директории логов - ИСПРАВЛЕНО
+LOG_DIR = os.path.join(INSTALL_DIR, "logs")  # Изменено с os.path.dirname(INSTALL_DIR)
 LOG_FILE = os.path.join(LOG_DIR, f"bot-run-{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.log")
 
 # Функция для логирования
@@ -85,16 +85,23 @@ async def update_all(message: types.Message):
     # Обновление IP
     ip_script = f"{INSTALL_DIR}/block_ips.py"
     if os.path.exists(ip_script):
-        result = subprocess.run(
-            [f"{INSTALL_DIR}/venv/bin/python3", ip_script],
-            capture_output=True, text=True
-        )
-        if result.returncode == 0:
-            await message.answer(f"✅ Обновление IP завершено:\n{result.stdout}")
-            log_to_file("Обновление IP завершено")
-        else:
-            await message.answer(f"⚠️ Ошибка обновления IP:\n{result.stderr}")
-            log_to_file(f"Ошибка обновления IP: {result.stderr}")
+        try:
+            result = subprocess.run(
+                [f"{INSTALL_DIR}/venv/bin/python3", ip_script],
+                capture_output=True, text=True, timeout=300
+            )
+            if result.returncode == 0:
+                await message.answer(f"✅ Обновление IP завершено:\n{result.stdout[:1000]}...")  # Ограничение длины
+                log_to_file("Обновление IP завершено")
+            else:
+                await message.answer(f"⚠️ Ошибка обновления IP:\n{result.stderr[:1000]}")
+                log_to_file(f"Ошибка обновления IP: {result.stderr}")
+        except subprocess.TimeoutExpired:
+            await message.answer("❌ Таймаут обновления IP (5 минут)")
+            log_to_file("Таймаут обновления IP")
+        except Exception as e:
+            await message.answer(f"❌ Исключение при обновлении IP: {e}")
+            log_to_file(f"Исключение при обновлении IP: {e}")
     else:
         await message.answer(f"❌ Файл {ip_script} не найден.")
         log_to_file(f"Файл {ip_script} не найден")
@@ -102,16 +109,23 @@ async def update_all(message: types.Message):
     # Обновление доменов
     domain_script = f"{INSTALL_DIR}/blocked-domains/block_domains.py"
     if os.path.exists(domain_script):
-        result = subprocess.run(
-            [f"{INSTALL_DIR}/venv/bin/python3", domain_script],
-            capture_output=True, text=True
-        )
-        if result.returncode == 0:
-            await message.answer(f"✅ Обновление доменов завершено:\n{result.stdout}")
-            log_to_file("Обновление доменов завершено")
-        else:
-            await message.answer(f"⚠️ Ошибка обновления доменов:\n{result.stderr}")
-            log_to_file(f"Ошибка обновления доменов: {result.stderr}")
+        try:
+            result = subprocess.run(
+                [f"{INSTALL_DIR}/venv/bin/python3", domain_script],
+                capture_output=True, text=True, timeout=300
+            )
+            if result.returncode == 0:
+                await message.answer(f"✅ Обновление доменов завершено:\n{result.stdout[:1000]}...")
+                log_to_file("Обновление доменов завершено")
+            else:
+                await message.answer(f"⚠️ Ошибка обновления доменов:\n{result.stderr[:1000]}")
+                log_to_file(f"Ошибка обновления доменов: {result.stderr}")
+        except subprocess.TimeoutExpired:
+            await message.answer("❌ Таймаут обновления доменов (5 минут)")
+            log_to_file("Таймаут обновления доменов")
+        except Exception as e:
+            await message.answer(f"❌ Исключение при обновлении доменов: {e}")
+            log_to_file(f"Исключение при обновлении доменов: {e}")
     else:
         await message.answer(f"❌ Файл {domain_script} не найден.")
         log_to_file(f"Файл {domain_script} не найден")
@@ -130,13 +144,22 @@ async def disable_blocking(message: types.Message):
         ["systemctl", "stop", "block-domains.service"],
         ["sh", "-c", "echo 'nameserver 8.8.8.8' > /etc/resolv.conf"]
     ]
+    
+    errors = []
     for cmd in commands:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        # Пропускаем ошибку iptables, если правило не существует
-        if result.returncode != 0 and "iptables" not in cmd:
-            await message.answer(f"⚠️ Ошибка: {result.stderr}")
-            log_to_file(f"Ошибка при выполнении {cmd}: {result.stderr}")
-            return
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            # Пропускаем ошибку iptables, если правило не существует
+            if result.returncode != 0 and "iptables" not in cmd[0]:
+                errors.append(f"{' '.join(cmd)}: {result.stderr}")
+        except subprocess.TimeoutExpired:
+            errors.append(f"{' '.join(cmd)}: timeout")
+        except Exception as e:
+            errors.append(f"{' '.join(cmd)}: {e}")
+    
+    if errors:
+        await message.answer(f"⚠️ Частичные ошибки:\n" + "\n".join(errors[:3]))
+    
     await message.answer("🚫 Защита успешно отключена.")
     log_to_file("Защита отключена")
 
@@ -155,15 +178,25 @@ async def enable_blocking(message: types.Message):
         ["systemctl", "start", "block-ips.service"],
         ["systemctl", "start", "block-domains.service"]
     ]
+    
+    errors = []
     for cmd in commands:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        # Пропускаем ошибку проверки iptables (-C)
-        if result.returncode != 0 and cmd[1] != "-C":
-            await message.answer(f"⚠️ Ошибка: {result.stderr}")
-            log_to_file(f"Ошибка при выполнении {cmd}: {result.stderr}")
-            return
-    await message.answer("✅ Защита успешно активирована.")
-    log_to_file("Защита включена")
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            # Пропускаем ошибку проверки iptables (-C)
+            if result.returncode != 0 and cmd[1] != "-C":
+                errors.append(f"{' '.join(cmd)}: {result.stderr}")
+        except subprocess.TimeoutExpired:
+            errors.append(f"{' '.join(cmd)}: timeout")
+        except Exception as e:
+            errors.append(f"{' '.join(cmd)}: {e}")
+    
+    if errors:
+        await message.answer(f"⚠️ Частичные ошибки:\n" + "\n".join(errors[:3]))
+        log_to_file(f"Ошибки включения защиты: {errors}")
+    else:
+        await message.answer("✅ Защита успешно активирована.")
+        log_to_file("Защита включена")
 
 @dp.message(lambda m: m.text == "♻️ Перезапустить сервисы")
 async def restart_services(message: types.Message):
@@ -177,14 +210,23 @@ async def restart_services(message: types.Message):
         ["iptables", "-D", "OUTPUT", "-m", "set", "--match-set", "blocked_ips", "dst", "-j", "DROP"],
         ["iptables", "-A", "OUTPUT", "-m", "set", "--match-set", "blocked_ips", "dst", "-j", "DROP"]
     ]
+    
+    errors = []
     for cmd in commands:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0 and "iptables" not in cmd:
-            await message.answer(f"⚠️ Ошибка: {result.stderr}")
-            log_to_file(f"Ошибка при выполнении {cmd}: {result.stderr}")
-            return
-    await message.answer("🚀 Сервисы успешно перезапущены.")
-    log_to_file("Сервисы перезапущены")
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if result.returncode != 0 and "iptables" not in cmd[0]:
+                errors.append(f"{' '.join(cmd)}: {result.stderr}")
+        except subprocess.TimeoutExpired:
+            errors.append(f"{' '.join(cmd)}: timeout")
+        except Exception as e:
+            errors.append(f"{' '.join(cmd)}: {e}")
+    
+    if errors:
+        await message.answer(f"⚠️ Частичные ошибки:\n" + "\n".join(errors[:3]))
+    else:
+        await message.answer("🚀 Сервисы успешно перезапущены.")
+        log_to_file("Сервисы перезапущены")
 
 @dp.message(lambda m: m.text == "📊 Состояние сервера")
 async def server_status(message: types.Message):
@@ -194,19 +236,27 @@ async def server_status(message: types.Message):
     log_to_file("Запрос состояния сервера")
 
     cmds = [
-        ["uptime"],
+        ["uptime", "-p"],
         ["df", "-h", "/"],
         ["free", "-h"],
         ["systemctl", "is-active", "unbound"],
-        ["iptables", "-L", "-n"]
+        ["systemctl", "is-active", "block-ips.service"],
+        ["systemctl", "is-active", "block-domains.service"]
     ]
-    report = ""
+    
+    report_parts = []
     for cmd in cmds:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        cmd_str = ' '.join(cmd)
-        report += f"💻 <b>Команда:</b> <code>{cmd_str}</code>\n{result.stdout}\n{'-'*20}\n"
-
-    # Используем HTML парсинг для красивого вывода, если aiogram настроен, или просто текст
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            cmd_str = ' '.join(cmd)
+            if result.returncode == 0:
+                report_parts.append(f"✅ <b>{cmd_str}:</b>\n<code>{result.stdout.strip()}</code>\n")
+            else:
+                report_parts.append(f"❌ <b>{cmd_str}:</b>\n<code>Ошибка: {result.stderr.strip()}</code>\n")
+        except Exception as e:
+            report_parts.append(f"⚠️ <b>{' '.join(cmd)}:</b>\n<code>Исключение: {e}</code>\n")
+    
+    report = "\n".join(report_parts)
     await message.answer(f"📊 <b>Состояние сервера:</b>\n\n{report}", parse_mode="HTML")
     log_to_file("Состояние сервера отправлено")
 
@@ -218,8 +268,12 @@ async def send_logs(message: types.Message):
     log_to_file("Запрошена отправка логов")
 
     try:
+        if not os.path.exists(LOG_DIR):
+            await message.answer("❌ Директория логов не существует")
+            return
+            
         log_files = sorted(
-            [f for f in os.listdir(LOG_DIR) if f.startswith("bot-run")],
+            [f for f in os.listdir(LOG_DIR) if f.startswith("bot-run") and f.endswith(".log")],
             reverse=True
         )
         if not log_files:
@@ -227,6 +281,10 @@ async def send_logs(message: types.Message):
             return
 
         log_path = os.path.join(LOG_DIR, log_files[0])
+        if os.path.getsize(log_path) == 0:
+            await message.answer("📂 Лог файл пуст")
+            return
+            
         await message.answer_document(FSInputFile(log_path), caption="📝 Ваш лог файл")
         log_to_file("Логи отправлены")
     except Exception as e:
@@ -234,9 +292,18 @@ async def send_logs(message: types.Message):
         log_to_file(f"Ошибка отправки логов: {e}")
 
 async def main():
-    # Удаляем вебхук перед поллингом, чтобы избежать конфликтов
-    await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    try:
+        # Проверка доступности бота
+        me = await bot.get_me()
+        print(f"Бот @{me.username} запущен успешно")
+        log_to_file(f"Бот @{me.username} запущен")
+        
+        # Удаляем вебхук перед поллингом
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    except Exception as e:
+        print(f"Ошибка запуска бота: {e}")
+        log_to_file(f"Ошибка запуска бота: {e}")
 
 if __name__ == "__main__":
     asyncio.run(main())
